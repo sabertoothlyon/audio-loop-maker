@@ -1,0 +1,129 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Audio Loop Maker</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@600;800&family=Rajdhani:wght@500;600;700&family=Share+Tech+Mono&display=swap" rel="stylesheet">
+<style>*{box-sizing:border-box}body{margin:0;font:15px Rajdhani,system-ui;background:#050911;color:#d7f6ff;height:100dvh;display:flex;flex-direction:column;overflow:hidden;background-image:linear-gradient(rgba(0,240,255,.055) 1px,transparent 1px),linear-gradient(90deg,rgba(0,240,255,.055) 1px,transparent 1px);background-size:28px 28px}
+body:after{content:"";position:fixed;inset:0;pointer-events:none;background:repeating-linear-gradient(0deg,rgba(255,255,255,.025) 0 1px,transparent 1px 3px);z-index:9}
+header{display:flex;gap:8px;align-items:center;padding:8px 12px;background:rgba(5,9,17,.92);border-bottom:1px solid rgba(0,240,255,.45)}header b{font-family:Orbitron;font-size:14px;letter-spacing:.08em;color:#00f0ff;white-space:nowrap}header span{font-family:"Share Tech Mono";color:#ffaa00;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+main{flex:1;position:relative;min-height:0}canvas#wave{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:ew-resize}
+#hud{position:absolute;left:8px;top:8px;background:rgba(5,9,17,.85);border:1px solid rgba(0,240,255,.5);padding:4px 8px;font-family:"Share Tech Mono";font-size:11px;color:#00f0ff;pointer-events:none}
+.panel{background:rgba(5,9,17,.94);border-top:1px solid rgba(0,240,255,.45);padding:8px 10px calc(8px + env(safe-area-inset-bottom));display:flex;flex-wrap:wrap;gap:7px 11px;align-items:center;max-height:46dvh;overflow:auto}
+label{font-size:13px;color:#8fd8e8;display:flex;align-items:center;gap:5px;font-weight:600}input[type=range]{width:100px;accent-color:#00f0ff}select,button{background:#0a1424;color:#d7f6ff;border:1px solid rgba(0,240,255,.5);padding:6px 9px;font:inherit;font-size:13px;clip-path:polygon(0 0,calc(100% - 8px) 0,100% 8px,100% 100%,8px 100%,0 calc(100% - 8px))}
+button{cursor:pointer;font-family:Orbitron;font-size:11px;letter-spacing:.05em}button.primary{background:#00f0ff;color:#050911}
+#status{font-family:"Share Tech Mono";font-size:11px;color:#ffaa00;width:100%}@media(max-width:560px){input[type=range]{width:76px}header span{display:none}}</style></head>
+<body>
+<header><b>AUDIO LOOP MAKER</b><span>TRIM // CROSSFADE // SEAMLESS PREVIEW // WAV EXPORT (WAV ONLY — NO MP3 ENCODER)</span></header>
+<main><canvas id="wave"></canvas><div id="hud">Drag the green / red handles</div></main>
+<div class="panel">
+<label>File <input type="file" id="file" accept="audio/*"></label>
+<label>Generate <select id="gen"><option value="pad">Ambient pad</option><option value="rain">Rain noise</option><option value="ocean">Ocean swell</option><option value="tone">Pure tone 220Hz</option></select></label>
+<button id="make">Generate</button>
+<label>Start <input type="range" id="start" min="0" max="1000" value="80"></label>
+<label>End <input type="range" id="end" min="0" max="1000" value="920"></label>
+<label>Crossfade <input type="range" id="xf" min="0" max="2000" value="600"> <span id="xfv">600ms</span></label>
+<button id="play" class="primary">▶ Loop preview</button>
+<button id="stop">■ Stop</button>
+<button id="wav">⬇ Export WAV</button>
+<div id="status">Generating an ambient pad to start…</div>
+</div>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), cv=$("wave"), ctx=cv.getContext("2d");
+let AC=null, buffer=null, source=null, playT0=0, loopBuf=null, raf=0, drag=null, name="ambient-pad";
+const ac=()=>AC||(AC=new (window.AudioContext||window.webkitAudioContext)());
+function status(s){$("status").textContent=s}
+function bounds(){const d=buffer?buffer.duration:1;let s=$("start").value/1000*d,e=$("end").value/1000*d;if(e-s<0.05)e=s+0.05;return[s,Math.min(e,d)]}
+function draw(){
+ const r=cv.parentElement.getBoundingClientRect(),dpr=Math.min(2,devicePixelRatio||1);
+ if(cv.width!==Math.round(r.width*dpr)){cv.width=r.width*dpr;cv.height=r.height*dpr}
+ const W=cv.width,H=cv.height;ctx.fillStyle="#050911";ctx.fillRect(0,0,W,H);ctx.strokeStyle="rgba(0,240,255,.07)";ctx.lineWidth=1;for(let gx=0;gx<W;gx+=28*dpr){ctx.beginPath();ctx.moveTo(gx,0);ctx.lineTo(gx,H);ctx.stroke()}for(let gy=0;gy<H;gy+=28*dpr){ctx.beginPath();ctx.moveTo(0,gy);ctx.lineTo(W,gy);ctx.stroke()}
+ if(!buffer)return;
+ const ch=buffer.getChannelData(0),[s,e]=bounds(),d=buffer.duration;
+ // loop region shading
+ ctx.fillStyle="rgba(0,240,255,.13)";ctx.fillRect(s/d*W,0,(e-s)/d*W,H);
+ // crossfade zones
+ const xf=Math.min($("xf").value/1000,(e-s)/2);
+ ctx.fillStyle="rgba(255,170,0,.22)";ctx.fillRect(s/d*W,0,xf/d*W,H);ctx.fillRect((e-xf)/d*W,0,xf/d*W,H);
+ const step=Math.max(1,Math.floor(ch.length/W)),peaks=new Float32Array(W);
+ for(let x=0;x<W;x++){let mx=0;const o=Math.floor(x/W*ch.length);for(let i=0;i<step;i+=Math.max(1,step>>4))mx=Math.max(mx,Math.abs(ch[o+i]||0));peaks[x]=mx}
+ ctx.beginPath();for(let x=0;x<W;x++)x?ctx.lineTo(x,(1-peaks[x])*H/2):ctx.moveTo(x,(1-peaks[x])*H/2);
+ for(let x=W-1;x>=0;x--)ctx.lineTo(x,(1+peaks[x])*H/2);ctx.closePath();
+ ctx.fillStyle="rgba(0,240,255,.28)";ctx.fill();ctx.strokeStyle="#00f0ff";ctx.lineWidth=Math.max(1,dpr);ctx.stroke();
+ ctx.strokeStyle="rgba(0,240,255,.35)";ctx.beginPath();ctx.moveTo(0,H/2);ctx.lineTo(W,H/2);ctx.stroke();
+ const handle=(t,c,label)=>{const x=t/d*W;ctx.fillStyle=c;ctx.fillRect(x-2*dpr,0,4*dpr,H);ctx.beginPath();ctx.arc(x,18*dpr,11*dpr,0,7);ctx.fill();ctx.fillStyle="#050911";ctx.font=`bold ${11*dpr}px system-ui`;ctx.textAlign="center";ctx.fillText(label,x,22*dpr)};
+ handle(s,"#00f0ff","S");handle(e,"#ffaa00","E");
+ if(source&&loopBuf){const t=((ac().currentTime-playT0)%loopBuf.duration);const x=(s+t)/d*W;ctx.fillStyle="#ffffff";ctx.fillRect(x-1,0,2,H)}
+ $("hud").textContent=`${name} · ${d.toFixed(2)}s · loop ${s.toFixed(2)}–${e.toFixed(2)}s (${(e-s).toFixed(2)}s) · xfade ${$("xf").value}ms`;
+}
+// --- generation (OfflineAudioContext so it behaves like a loaded file) ---
+async function generate(kind){
+ const sr=44100,dur=kind==="tone"?4:8,off=new OfflineAudioContext(2,sr*dur,sr);
+ if(kind==="pad"){ // slow Cmaj9 pad, gentle LFO — naturally loopable
+  [130.81,196,261.63,329.63,493.88].forEach((f,i)=>{const o=off.createOscillator(),g=off.createGain(),fl=off.createBiquadFilter();
+   o.type=i<2?"sine":"triangle";o.frequency.value=f;o.detune.value=(i-2)*4;fl.type="lowpass";fl.frequency.value=900;
+   g.gain.value=0;g.gain.linearRampToValueAtTime(.11,1.5);g.gain.setValueAtTime(.11,dur-1.5);g.gain.linearRampToValueAtTime(0,dur);
+   const lfo=off.createOscillator(),lg=off.createGain();lfo.frequency.value=.07+i*.03;lg.gain.value=.035;lfo.connect(lg);lg.connect(g.gain);
+   o.connect(fl);fl.connect(g);g.connect(off.destination);o.start();o.stop(dur);lfo.start();lfo.stop(dur)});
+ }else if(kind==="tone"){const o=off.createOscillator(),g=off.createGain();o.frequency.value=220;g.gain.value=.35;o.connect(g);g.connect(off.destination);o.start();o.stop(dur);
+ }else{ // noise: rain = bright hiss, ocean = slow-swelling low rumble
+  const len=sr*dur,nb=off.createBuffer(1,len,sr),d=nb.getChannelData(0);let last=0;
+  for(let i=0;i<len;i++){const w=Math.random()*2-1;last=(last+.02*w)/1.02;d[i]=kind==="ocean"?last*3.2:w*.5}
+  const src=off.createBufferSource();src.buffer=nb;src.loop=true;
+  const fl=off.createBiquadFilter();fl.type=kind==="ocean"?"lowpass":"bandpass";fl.frequency.value=kind==="ocean"?420:5200;fl.Q.value=.6;
+  const g=off.createGain();g.gain.value=kind==="ocean"?.5:.22;
+  if(kind==="ocean"){const lfo=off.createOscillator(),lg=off.createGain();lfo.frequency.value=.09;lg.gain.value=.28;lfo.connect(lg);lg.connect(g.gain);lfo.start();lfo.stop(dur)}
+  src.connect(fl);fl.connect(g);g.connect(off.destination);src.start();src.stop(dur);
+ }
+ buffer=await off.startRendering();name=kind;$("start").value=kind==="tone"?0:60;$("end").value=kind==="tone"?1000:940;
+ stop();draw();status(`Generated ${kind} (${buffer.duration.toFixed(1)}s). Drag handles, then ▶ Loop preview.`);
+ return buffer;
+}
+// --- seamless loop render: tail crossfaded into head, length shrinks by fade ---
+function renderLoop(){
+ if(!buffer)throw new Error("no audio");
+ const sr=buffer.sampleRate,[s,e]=bounds(),s0=Math.floor(s*sr),len=Math.floor((e-s)*sr);
+ const fade=Math.min(Math.floor($("xf").value/1000*sr),Math.floor(len/2)),outLen=len-fade;
+ const out=ac().createBuffer(buffer.numberOfChannels,outLen,sr);
+ for(let c=0;c<buffer.numberOfChannels;c++){const src=buffer.getChannelData(c),dst=out.getChannelData(c);
+  for(let i=0;i<outLen;i++){ if(i<fade){const t=i/fade,w=Math.sin(t*Math.PI/2);dst[i]=src[s0+i]*w+src[s0+len-fade+i]*Math.cos(t*Math.PI/2)}
+   else dst[i]=src[s0+i]}}
+ loopBuf=out;return out;
+}
+function seamMetric(b){let m=0;for(let c=0;c<b.numberOfChannels;c++){const d=b.getChannelData(c);m=Math.max(m,Math.abs(d[0]-d[d.length-1]))}return m}
+async function play(){await ac().resume();stop();const b=renderLoop();source=ac().createBufferSource();source.buffer=b;source.loop=true;
+ const g=ac().createGain();g.gain.value=.9;source.connect(g);g.connect(ac().destination);source.start();playT0=ac().currentTime;
+ status(`Looping seamlessly: ${b.duration.toFixed(2)}s baked loop, seam step ${seamMetric(b).toFixed(4)} (0 = perfect).`);
+ const tick=()=>{draw();if(source)raf=requestAnimationFrame(tick)};tick()}
+function stop(){if(source){try{source.stop()}catch(e){}source=null}cancelAnimationFrame(raf);draw()}
+// --- WAV encode (16-bit PCM) ---
+function encodeWAV(b){
+ const n=b.numberOfChannels,len=b.length,bytes=44+len*n*2,ab=new ArrayBuffer(bytes),v=new DataView(ab);
+ const str=(o,s)=>{for(let i=0;i<s.length;i++)v.setUint8(o+i,s.charCodeAt(i))};
+ str(0,"RIFF");v.setUint32(4,bytes-8,true);str(8,"WAVEfmt ");v.setUint32(16,16,true);v.setUint16(20,1,true);
+ v.setUint16(22,n,true);v.setUint32(24,b.sampleRate,true);v.setUint32(28,b.sampleRate*n*2,true);v.setUint16(32,n*2,true);v.setUint16(34,16,true);
+ str(36,"data");v.setUint32(40,len*n*2,true);let o=44;
+ const chans=[...Array(n)].map((_,c)=>b.getChannelData(c));
+ for(let i=0;i<len;i++)for(let c=0;c<n;c++){const x=Math.max(-1,Math.min(1,chans[c][i]));v.setInt16(o,x<0?x*32768:x*32767,true);o+=2}
+ return new Blob([ab],{type:"audio/wav"});
+}
+function download(blob,fn){const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=fn;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000)}
+$("make").onclick=()=>generate($("gen").value);
+$("play").onclick=()=>play().catch(e=>status("⚠ "+e.message));
+$("stop").onclick=stop;
+$("wav").onclick=()=>{const b=renderLoop();download(encodeWAV(b),name+"-loop.wav");status(`Exported ${name}-loop.wav — ${b.duration.toFixed(2)}s, ${b.sampleRate}Hz, seam step ${seamMetric(b).toFixed(4)}.`)};
+$("file").onchange=async e=>{const f=e.target.files[0];if(!f)return;try{buffer=await ac().decodeAudioData(await f.arrayBuffer());name=f.name.replace(/\.[^.]+$/,"");$("start").value=0;$("end").value=1000;stop();draw();status(`Loaded ${f.name} (${buffer.duration.toFixed(2)}s, ${buffer.numberOfChannels}ch).`)}catch(err){status("⚠ Could not decode that file: "+err.message)}};
+["start","end","xf"].forEach(id=>$(id).oninput=()=>{$("xfv").textContent=$("xf").value+"ms";if(source)play();else draw()});
+// drag handles on waveform
+function posT(ev){const r=cv.getBoundingClientRect();return Math.max(0,Math.min(1,(ev.clientX-r.left)/r.width))}
+cv.addEventListener("pointerdown",ev=>{if(!buffer)return;const t=posT(ev),s=$("start").value/1000,e=$("end").value/1000;drag=Math.abs(t-s)<Math.abs(t-e)?"start":"end";cv.setPointerCapture(ev.pointerId);move(ev)});
+function move(ev){if(!drag)return;$(drag).value=Math.round(posT(ev)*1000);draw()}
+cv.addEventListener("pointermove",move);cv.addEventListener("pointerup",()=>{drag=null;if(source)play()});
+addEventListener("resize",draw);
+generate("pad");
+// synthetic test hook
+window.__test=async()=>{const out={};await generate("rain");out.duration=buffer.duration;
+ $("start").value=100;$("end").value=900;$("xf").value=500;const b=renderLoop();
+ out.loopDuration=+b.duration.toFixed(3);out.expected=+(8*.8-.5).toFixed(3);out.seam=+seamMetric(b).toFixed(5);
+ const blob=encodeWAV(b),head=new Uint8Array(await blob.slice(0,4).arrayBuffer());
+ out.wavMagic=String.fromCharCode(...head);out.wavBytes=blob.size;
+ await generate("tone");$("xf").value=0;out.toneSeam=+seamMetric(renderLoop()).toFixed(5);
+ out.ok=out.wavMagic==="RIFF"&&Math.abs(out.loopDuration-out.expected)<.01&&out.seam<.2;return out};
+</script></body></html>
